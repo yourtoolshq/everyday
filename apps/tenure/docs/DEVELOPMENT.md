@@ -75,4 +75,21 @@ pnpm data restore <backup>
 
 Inside the running container the same commands are `yt-data backup`, `yt-data list`, and `yt-data restore <backup>`. The CLI talks to the running app when it is listening, and opens the data directory directly when the app is stopped.
 
+## Moving to Everyday OS
+
+Everyday OS imports a ZIP with a CSV for each kind of record and the original files. `export-everyday` makes one from a backup. It never opens the app's own data, so the app can keep running.
+
+```sh
+docker exec tenure-app-1 yt-data backup
+docker exec tenure-app-1 export-everyday /tmp/everyday.zip
+docker cp tenure-app-1:/tmp/everyday.zip .
+docker exec tenure-app-1 rm /tmp/everyday.zip
+```
+
+It takes the newest backup, or the one given with `--backup <backup>`. During development, run `pnpm export:everyday everyday.zip` from the app directory.
+
+It prints what Everyday OS has no place for, which is also in the ZIP as `_left-out.txt`.
+
+## Schema changes
+
 After changing the schema, generate and commit a migration with `pnpm db:generate`, then run `pnpm migrations:check`.

@@ -15,7 +15,7 @@ ENV SKIP_ENV_VALIDATION=1
 ENV DATA_DIR=/tmp/tenure-build-data
 COPY --from=deps /app/ .
 COPY --from=prepare /app/out/full/ .
-RUN pnpm turbo build --filter=tenure
+RUN pnpm turbo build --filter=tenure && pnpm --filter tenure build:export
 
 FROM node:22-alpine AS runner
 ARG APP_VERSION=
@@ -34,10 +34,11 @@ COPY --from=builder --chown=nextjs:nodejs /app/apps/tenure/public ./apps/tenure/
 COPY --from=builder --chown=nextjs:nodejs /app/apps/tenure/drizzle ./apps/tenure/drizzle
 COPY --from=builder --chown=nextjs:nodejs /app/apps/tenure/scripts ./apps/tenure/scripts
 COPY --from=builder --chown=nextjs:nodejs /app/packages/data/dist/yt-data.cjs ./apps/tenure/scripts/yt-data.cjs
+COPY --from=builder --chown=nextjs:nodejs /app/apps/tenure/dist/export-everyday.cjs ./apps/tenure/scripts/export-everyday.cjs
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
 COPY --from=builder --chown=nextjs:nodejs /app/apps/tenure/node_modules ./apps/tenure/node_modules
 
-RUN ln -s /app/apps/tenure/scripts/yt-data /usr/local/bin/yt-data
+RUN ln -s /app/apps/tenure/scripts/yt-data /usr/local/bin/yt-data && ln -s /app/apps/tenure/scripts/export-everyday /usr/local/bin/export-everyday
 
 WORKDIR /app/apps/tenure
 EXPOSE 3000
