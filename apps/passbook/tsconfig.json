@@ -9,6 +9,7 @@
       "~/*": ["./shared/*"]
     }
   },
+  "files": ["scripts/export-everyday.ts"],
   "include": [
     "shared/lib/**/*.ts",
     "shared/server/**/*.ts",

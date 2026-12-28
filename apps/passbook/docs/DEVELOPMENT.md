@@ -85,6 +85,41 @@ pnpm data list
 pnpm data restore <backup id>
 ```
 
+## Moving to Everyday OS
+
+Everyday OS imports a ZIP with a CSV for each kind of record and the original files. `export:everyday` makes one from a backup. The backup is restored into a temporary folder, which checks it and brings an older one up to date, so the app's own data is never opened and the app can keep running.
+
+1. In the app, open **Settings → Data & backups**, choose **Back up now**, and then **Download** next to the new backup. The desktop app also keeps them in `~/Library/Application Support/Passbook/backups`.
+2. From the repository root:
+
+   ```sh
+   pnpm install
+   pnpm --silent --filter passbook export:everyday ~/Downloads/passbook.zip --backup ~/Downloads/passbook-<time>.ytbackup
+   ```
+
+3. Import `passbook.zip` in Everyday OS.
+
+Without `--backup` it takes the newest one in `BACKUP_DIR`, which is `.data/backups` during development.
+
+What it prints is also in the ZIP as `_report.txt`:
+
+- how many of each kind there were, how many are in the export, and why the others are not
+- for each account, what to compare after the import: missing periods, contributions and withdrawals by year, and how many files it has
+- what to check or enter by hand, with the full text of whatever could not be taken over
+- what a stock or fund had that has no field there, such as its ISIN
+
+How it maps what has no equal there:
+
+- An account has one currency there. It comes from the investment statements, and is CAD when they say none.
+- A rate is a number, or one beside the bank's prime rate. A limit or a fee is an amount. Any other text goes into the notes of the terms.
+- There is one entry of terms a day. The last one counts, and the report has the others.
+- An activity becomes a discussion. It is marked as resolved when it has a resolved date. Without one it is not marked as unresolved, because Passbook never said so.
+- A statement keeps its period, amounts, holdings and cash. A holding is called by its name with its series, and has its ticker or fund code. A book value of the whole account, income, a printed value change and notes go into the notes of the statement's file.
+- A holding with a quantity and a value of zero is no longer held.
+- Drafts of investment details are not taken over. Save them and make a new backup, or enter them there.
+- A file over 20 MB is in the ZIP, but Everyday OS refuses it.
+- Icons of banks are in the ZIP under `icons`, to add by hand.
+
 ## macOS package (unsigned)
 
 ```sh
