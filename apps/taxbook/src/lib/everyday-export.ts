@@ -78,6 +78,7 @@ const maxTitle = 200;
 /** What one import can have. */
 const maxRows = 5_000;
 const maxFiles = 2_000;
+const maxBytes = 2 * 1024 ** 3;
 
 // The lines of a return that Everyday OS keeps something for.
 const personLines = new Set(
@@ -208,6 +209,7 @@ export function buildEverydayExport(
 ): EverydayExport {
   const files: EverydayExport["files"] = [];
   const paths = new Set<string>();
+  let bytes = 0;
   const entries: Row[] = [];
   const claims: Row[] = [];
   const returns: Row[] = [];
@@ -329,6 +331,7 @@ export function buildEverydayExport(
       path = `files/${year}/${name} (${copy})${extension}`;
     }
     paths.add(path.toLowerCase());
+    bytes += file.sizeBytes;
     files.push({ fileId: file.fileId, path });
     documents.push({ record, file: path, purpose });
   };
@@ -1111,6 +1114,24 @@ export function buildEverydayExport(
       (line) =>
         !claims.some((claim) => claim.year === year && claim.line === line),
     );
+    // On a line that someone claims, an item can still be on no return.
+    const beside = data.taxItems.filter((item) => {
+      const line = lineOf(item);
+      return (
+        yearOf.get(item.taxYearId) === year &&
+        item.personId === null &&
+        (item.actualAmountCents ?? 0) !== 0 &&
+        line !== null &&
+        claims.some((claim) => claim.year === year && claim.line === line) &&
+        !data.filingItemValues.some(({ taxItemId }) => taxItemId === item.id)
+      );
+    });
+    if (beside.length > 0) {
+      remarks.push({
+        year,
+        text: `On a line that someone claimed, but on no filed return: ${beside.map((item) => `${quoted(item.name)} (${optional(item.actualAmountCents)})`).join(", ")}. The claim says less than the line because of it.`,
+      });
+    }
     if (unclaimed.length > 0) {
       remarks.push({
         year,
@@ -1137,6 +1158,9 @@ export function buildEverydayExport(
     }
   }
   const rows = sum(Object.values(tables).map(({ length }) => length));
+  // The tables and the report count as files too.
+  const inZip =
+    files.length + Object.keys(tables).length + typedPaychecks.length + 1;
 
   // What was there against what is in the files, without what comes from Tenure.
   const before = sum(
@@ -1161,8 +1185,8 @@ export function buildEverydayExport(
       remarks,
       typedPaychecks,
       tooLarge:
-        rows > maxRows || files.length > maxFiles
-          ? `The export has ${rows} rows and ${files.length} files, and one import takes ${maxRows} rows and ${maxFiles} files. It has to be split before it can be imported.`
+        rows > maxRows || inZip > maxFiles || bytes > maxBytes
+          ? `The export has ${rows} rows, ${inZip} files and ${Math.ceil(bytes / 1024 ** 2)} MB. One import takes ${maxRows} rows, ${maxFiles} files and 2048 MB, so it has to be split before it can be imported.`
           : null,
       dropped: notCarried(data),
       people: inOrder.map(({ id }) => people.get(id) ?? ""),
@@ -1187,7 +1211,7 @@ function notCarried(data: TaxbookData) {
     active && `The active year: ${active.year}. There is none in Everyday OS`,
     statuses &&
       `The status of tax documents: ${statuses}. There, one with a file is received`,
-  ].filter((line) => typeof line === "string");
+  ].filter((line): line is string => Boolean(line));
 }
 
 const heading = (text: string) => `${text}\n${"=".repeat(text.length)}`;
