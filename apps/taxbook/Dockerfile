@@ -15,7 +15,7 @@ ENV SKIP_ENV_VALIDATION=1
 ENV DATA_DIR=/tmp/taxbook-build-data
 COPY --from=deps /app/ .
 COPY --from=prepare /app/out/full/ .
-RUN pnpm turbo build --filter=taxbook
+RUN pnpm turbo build --filter=taxbook && pnpm --filter taxbook build:export
 
 FROM node:22-alpine AS runner
 ARG APP_VERSION=
@@ -34,10 +34,11 @@ COPY --from=builder --chown=nextjs:nodejs /app/apps/taxbook/public ./apps/taxboo
 COPY --from=builder --chown=nextjs:nodejs /app/apps/taxbook/drizzle ./apps/taxbook/drizzle
 COPY --from=builder --chown=nextjs:nodejs /app/apps/taxbook/scripts ./apps/taxbook/scripts
 COPY --from=builder --chown=nextjs:nodejs /app/packages/data/dist/yt-data.cjs ./apps/taxbook/scripts/yt-data.cjs
+COPY --from=builder --chown=nextjs:nodejs /app/apps/taxbook/dist/export-everyday.cjs ./apps/taxbook/scripts/export-everyday.cjs
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
 COPY --from=builder --chown=nextjs:nodejs /app/apps/taxbook/node_modules ./apps/taxbook/node_modules
 
-RUN ln -s /app/apps/taxbook/scripts/yt-data /usr/local/bin/yt-data
+RUN ln -s /app/apps/taxbook/scripts/yt-data /usr/local/bin/yt-data && ln -s /app/apps/taxbook/scripts/export-everyday /usr/local/bin/export-everyday
 
 WORKDIR /app/apps/taxbook
 EXPOSE 3000
