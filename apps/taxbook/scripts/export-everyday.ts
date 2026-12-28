@@ -68,6 +68,7 @@ async function exportBackup(backup: string, destination: string) {
     }
     const { tables, files, typedPaychecks, report } = buildEverydayExport(
       {
+        households: await db.select().from(schema.households),
         people: await db.select().from(schema.people),
         taxYears: await db.select().from(schema.taxYears),
         taxItems: await db.select().from(schema.taxItems),
@@ -116,8 +117,8 @@ async function exportBackup(backup: string, destination: string) {
       zip.addFile(source, path);
     }
     // The import leaves out a file whose name starts with "_".
-    if (typedPaychecks.length > 0) {
-      zip.addBuffer(Buffer.from(toCsv(typedPaychecks)), "_typed-paychecks.csv");
+    for (const { file, rows } of typedPaychecks) {
+      zip.addBuffer(Buffer.from(toCsv(rows)), file);
     }
     zip.addBuffer(Buffer.from(report), "_report.txt");
     zip.end();

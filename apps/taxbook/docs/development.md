@@ -48,13 +48,14 @@ What it prints is also in the ZIP as `_report.txt`:
 
 - how many of each kind there were, how many are in the export, and why the others are not
 - the totals of each year, line and person, to compare after the import
-- the pay of each job, to compare with Tenure. Paycheques that were typed in here may be missing there. They are in `_typed-paychecks.csv`, which Everyday OS can import into a job once the underscore is removed from its name.
+- the pay of each job, to compare with Tenure. Paycheques that were typed in here may be missing there. The ZIP has a `_paycheques ….csv` for each such job. Take the underscore off its name to import it on the page of that job.
 - what to check or enter by hand
 
 How it maps what has no equal there:
 
 - A tax item goes to the line of its treatment, or else to the one line its reference names. Otherwise the import asks. A record, or an item without records, is one entry.
 - A tax document is a slip from its issuer. When it is the only one of an item without records, it has the item's amount.
+- A filed return has the amounts it was filed with. Where Taxbook doesn't know one, Everyday OS copies what is there for the year, and the report says so.
 - A household item has no person. Who claimed it comes from the filed returns that included it. Otherwise nobody claims it until someone chooses.
 - Each self-employment record is an entry on line 13500, from the business and with its receipt. An expense is below zero, so the line comes to the net income.
 - CRA reference documents, tuition balances and the homeowner advance are kept with the year under Other.

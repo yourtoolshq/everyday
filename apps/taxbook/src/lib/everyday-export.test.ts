@@ -54,6 +54,7 @@ const paycheque: TaxbookData["paycheques"][number] = {
 };
 
 const data: TaxbookData = {
+  households: [{ name: "Home", tenureLastSyncAt: null }],
   people: [
     { id: 1, householdId: 1, name: "Person A", sortOrder: 0 },
     { id: 2, householdId: 1, name: "Person B", sortOrder: 1 },
@@ -239,6 +240,17 @@ const data: TaxbookData = {
       differenceNote: "Without the glasses case",
     },
     {
+      // Its item moved to line 12100 after the return was filed.
+      id: 3,
+      filingId: 1,
+      taxItemId: 2,
+      itemName: "Interest",
+      ownerLabel: "Person A",
+      taxLineReference: "13000",
+      amountCents: 12_000,
+      differenceNote: null,
+    },
+    {
       id: 2,
       filingId: 1,
       taxItemId: null,
@@ -377,11 +389,9 @@ describe("export for Everyday OS", () => {
         filed_on: "2025-04-01",
         result: "-20.00",
         notes:
-          "Filed amounts:\nMedical: 400.00. Without the glasses case\nGone (Schedule 3): 11.00",
+          "Filed amounts in the old Taxbook:\nMedical: 400.00. Without the glasses case\nGone (Schedule 3): 11.00\n\nNot among the filed amounts in the old Taxbook:\nEmployment income — Employer: 4000.00",
         "33099": "400.00",
-        // What was tracked and is not in the list was not on the return.
-        "10100": "0.00",
-        "12100": "0.00",
+        "13000": "120.00",
       },
     ]);
     expect(tables.tax_claims).toEqual([
@@ -389,6 +399,7 @@ describe("export for Everyday OS", () => {
     ]);
     expect(tables.tax_return_events).toMatchObject([
       {
+        return: "filing-1",
         type: "notice_of_assessment",
         amount: "-21.00",
         notes: "Refund or payment date: 2025-05-20",
@@ -423,14 +434,21 @@ describe("export for Everyday OS", () => {
   });
 
   it("lists only the paycheques that were typed in here", () => {
-    expect(typedPaychecks).toMatchObject([
+    expect(typedPaychecks).toEqual([
       {
-        job: "Employer",
-        pay_date: "2024-02-29",
-        gross: "2000.00",
-        income_tax: null,
-        federal_income_tax: "200.00",
-        net: "1650.00",
+        file: "_paycheques 2024 Employer, Person A (1).csv",
+        rows: [
+          expect.objectContaining({
+            pay_date: "2024-02-29",
+            gross: "2000.00",
+            income_tax: null,
+            federal_income_tax: "200.00",
+            // Entered as zero, unlike a deduction that this job doesn't have.
+            ei: "0.00",
+            wage_loss: null,
+            net: "1650.00",
+          }),
+        ],
       },
     ]);
     expect(report).toContain("2 paycheques, 1 typed in here, gross 4000.00");
@@ -443,6 +461,25 @@ describe("export for Everyday OS", () => {
     expect(report).toContain("Tax items: 7 there, 6 in the export");
     expect(report).toContain("Amounts: 620.45 there, 620.45 in the export.");
     expect(report).toContain("33099: all 450.00; claimed by Person A 400.00");
+  });
+
+  it("points out what it didn't look at, and tells two people of one name apart", () => {
+    const [first] = data.records;
+    const odd = buildEverydayExport(
+      {
+        ...data,
+        people: data.people.map((person) => ({ ...person, name: "Person A" })),
+        // Pay can't have records here, so nothing expects one.
+        records: [...data.records, { ...first!, id: 9, taxItemId: 1 }],
+      },
+      { today: "2025-12-01", missingFiles: new Set() },
+    );
+    expect(odd.report).toContain(
+      "Records: 3 there, 2 in the export\n  1 not: NOT LOOKED AT",
+    );
+    expect(
+      odd.tables.tax_entries?.find(({ id }) => id === "business-record-1"),
+    ).toMatchObject({ person: "Person A (2)" });
   });
 
   it("quotes cells", () => {

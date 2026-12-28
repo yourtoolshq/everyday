@@ -1,6 +1,7 @@
 import type { TaxTreatment } from "~/domain/tax-item";
 import type * as schema from "~/server/db/schema";
 import { craReferenceCategoryLabels } from "~/domain/cra-reference";
+import { payFrequencyLabels } from "~/domain/employment";
 import { businessExpenseCategoryDetails } from "~/domain/self-employment";
 import { taxDocumentDisplayType } from "~/domain/tax-document";
 import { itemTypeLabels, taxTreatmentLineSuggestions } from "~/domain/tax-item";
@@ -15,6 +16,10 @@ type Rows<
 > = Omit<Table["$inferSelect"], "createdAt" | "updatedAt" | Without>[];
 
 export type TaxbookData = {
+  households: Pick<
+    (typeof schema.households)["$inferSelect"],
+    "name" | "tenureLastSyncAt"
+  >[];
   people: Rows<typeof schema.people>;
   taxYears: Rows<typeof schema.taxYears>;
   taxItems: Rows<typeof schema.taxItems>;
@@ -58,8 +63,11 @@ export type EverydayExport = {
   tables: Record<string, Row[]>;
   /** Where each stored file goes in the ZIP. */
   files: { fileId: string; path: string }[];
-  /** Paycheques that were typed in here, so Tenure may not have them. */
-  typedPaychecks: Row[];
+  /**
+   * Paycheques that were typed in here, so Tenure may not have them. Each job has its own, because
+   * they are imported into one job.
+   */
+  typedPaychecks: { file: string; rows: Row[] }[];
   tallies: Tally[];
   report: string;
 };
@@ -67,6 +75,9 @@ export type EverydayExport = {
 const maxFileBytes = 20 * 1024 * 1024;
 const maxNotes = 4_000;
 const maxTitle = 200;
+/** What one import can have. */
+const maxRows = 5_000;
+const maxFiles = 2_000;
 
 // The lines of a return that Everyday OS keeps something for.
 const personLines = new Set(
@@ -133,18 +144,22 @@ const slipKinds = [
 const slipKey = (text: string) => text.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
 const deductionColumns = [
-  ["income_tax", "incomeTaxCents"],
-  ["federal_income_tax", "federalIncomeTaxCents"],
-  ["provincial_income_tax", "manitobaIncomeTaxCents"],
-  ["cpp", "cppCents"],
-  ["cpp2", "cpp2Cents"],
-  ["ei", "eiCents"],
-  ["wage_loss", "wiCents"],
-  ["long_term_disability", "ltdCents"],
-  ["extended_health", "extendedHealthCents"],
-  ["travel_medical", "travelMedicalCents"],
-  ["union_dues", "unionDuesCents"],
-  ["other", "otherDeductionsCents"],
+  ["income_tax", "incomeTaxCents", "incomeTaxEnabled"],
+  ["federal_income_tax", "federalIncomeTaxCents", "federalIncomeTaxEnabled"],
+  [
+    "provincial_income_tax",
+    "manitobaIncomeTaxCents",
+    "manitobaIncomeTaxEnabled",
+  ],
+  ["cpp", "cppCents", "cppEnabled"],
+  ["cpp2", "cpp2Cents", "cpp2Enabled"],
+  ["ei", "eiCents", "eiEnabled"],
+  ["wage_loss", "wiCents", "wiEnabled"],
+  ["long_term_disability", "ltdCents", "ltdEnabled"],
+  ["extended_health", "extendedHealthCents", "extendedHealthEnabled"],
+  ["travel_medical", "travelMedicalCents", "travelMedicalEnabled"],
+  ["union_dues", "unionDuesCents", "unionDuesEnabled"],
+  ["other", "otherDeductionsCents", "otherDeductionsEnabled"],
 ] as const;
 
 const decimal = (cents: number) => (cents / 100).toFixed(2);
@@ -198,18 +213,40 @@ export function buildEverydayExport(
   const returns: Row[] = [];
   const events: Row[] = [];
   const documents: Row[] = [];
-  const typedPaychecks: Row[] = [];
+  const typedPaychecks: EverydayExport["typedPaychecks"] = [];
 
-  const tallies = new Map<string, Tally>();
-  const tally = (what: string, reason: string | null = null) => {
-    const one = tallies.get(what) ?? {
+  // Counted from the tables themselves, so that a row that nothing below looks at shows.
+  const adjustments = data.filings.filter(({ kind }) => kind === "adjustment");
+  const tallies = new Map<string, Tally>(
+    Object.entries({
+      "Tax years": data.taxYears,
+      "Tax items": data.taxItems,
+      Records: data.records,
+      "Tax documents": data.taxDocuments,
+      "Self-employment businesses": data.businessActivities,
+      "Self-employment records": data.businessRecords,
+      "CRA reference documents": data.craReferenceDocuments,
+      Returns: data.filings.filter(({ kind }) => kind !== "adjustment"),
+      "Amounts on filed returns": data.filingItemValues,
+      Adjustments: adjustments,
+      Assessments: data.assessments,
+      Files: [
+        ...data.recordAttachments,
+        ...data.taxDocumentAttachments,
+        ...data.businessRecordAttachments,
+        ...data.craReferenceDocumentAttachments,
+        ...data.filingAttachments,
+        ...data.assessmentAttachments,
+      ],
+      Jobs: data.employments,
+      Paycheques: data.paycheques,
+    }).map(([what, rows]) => [
       what,
-      there: 0,
-      taken: 0,
-      not: new Map<string, number>(),
-    };
-    tallies.set(what, one);
-    one.there += 1;
+      { what, there: rows.length, taken: 0, not: new Map<string, number>() },
+    ]),
+  );
+  const tally = (what: string, reason: string | null = null) => {
+    const one = tallies.get(what)!;
     if (reason === null) one.taken += 1;
     else one.not.set(reason, (one.not.get(reason) ?? 0) + 1);
   };
@@ -217,7 +254,18 @@ export function buildEverydayExport(
   const remarks: { year: number; text: string; full?: string }[] = [];
 
   const yearOf = new Map(data.taxYears.map(({ id, year }) => [id, year]));
-  const people = new Map(data.people.map(({ id, name }) => [id, name]));
+  const inOrder = [...data.people].sort(
+    (one, other) => one.sortOrder - other.sortOrder || one.id - other.id,
+  );
+  // The import knows people by name, so two of one name need two.
+  const people = new Map(
+    inOrder.map(({ id, name }, index) => {
+      const before = inOrder
+        .slice(0, index)
+        .filter((other) => other.name.toLowerCase() === name.toLowerCase());
+      return [id, before.length > 0 ? `${name} (${before.length + 1})` : name];
+    }),
+  );
   const nameOf = (id: number | null) => (id ? (people.get(id) ?? null) : null);
   const attachments = <T extends Attachment>(
     rows: T[],
@@ -394,8 +442,15 @@ export function buildEverydayExport(
       item.taxTreatment !== null &&
       item.taxLineReference === taxTreatmentLineSuggestions[item.taxTreatment];
     const mapped = certain && item.taxLineReference && !isSuggested;
+    const other = lineIn(item.taxLineReference);
+    if (mapped && other && other !== certain) {
+      remarks.push({
+        year,
+        text: `${quoted(item.name)} is on line ${certain} because of its treatment here, but its reference says ${other}. Move it if the reference is right.`,
+      });
+    }
     const context = joined([
-      mapped && lineIn(item.taxLineReference) !== certain
+      mapped && other !== certain
         ? `Line in the old Taxbook: ${item.taxLineReference}`
         : null,
       item.notes?.trim(),
@@ -483,7 +538,6 @@ export function buildEverydayExport(
     }
 
     if (business) {
-      tally("Tax items");
       const mine = data.businessRecords.filter(
         ({ businessActivityId }) => businessActivityId === business.id,
       );
@@ -516,11 +570,15 @@ export function buildEverydayExport(
       }
       if (mine.length === 0) {
         tally("Self-employment businesses", "Nothing was entered for them");
+        tally("Tax items", "Of a business without records");
         remarks.push({
           year,
           text: `The business ${quoted(business.name)} of ${nameOf(business.personId)} has no records.`,
         });
-      } else tally("Self-employment businesses");
+      } else {
+        tally("Self-employment businesses");
+        tally("Tax items");
+      }
       if (item.notes?.trim()) {
         remarks.push({
           year,
@@ -549,13 +607,14 @@ export function buildEverydayExport(
         year,
         text: `${quoted(item.name)} has no line that is certain. The import asks which one it is.`,
       });
-    } else if (
-      certain === employmentLine &&
-      !(slips.length === 1 && slips[0]?.type === "t4")
-    ) {
+    } else if (certain === employmentLine) {
+      const isT4 =
+        own.length === 0 && slips.length === 1 && slips[0]?.type === "t4";
       remarks.push({
         year,
-        text: `${quoted(item.name)} is pay that was typed in as a tax item. Everyday OS takes pay from Tenure or from a T4 only, so the import refuses it. Add the job in Tenure, or enter its T4.`,
+        text: isT4
+          ? `The amount of ${quoted(item.name)} (${optional(amount) ?? "none"}) was typed in and is now box 14 of its T4. Compare it with the T4.`
+          : `${quoted(item.name)} is pay that was typed in as a tax item. Everyday OS takes pay from Tenure or from a T4 only, so the import refuses it. Add the job in Tenure, or enter its T4.`,
       });
     }
     if (premiums) {
@@ -667,9 +726,14 @@ export function buildEverydayExport(
     );
     const amounts = new Map<string, number>();
     const texts: string[] = [];
+    let absent = "";
     for (const value of values) {
       const item = value.taxItemId ? itemsById.get(value.taxItemId) : undefined;
-      const line = item ? lineOf(item) : lineIn(value.taxLineReference);
+      // The item can have moved to another line since.
+      const line =
+        item && item.taxLineReference === value.taxLineReference
+          ? lineOf(item)
+          : lineIn(value.taxLineReference);
       const counts =
         line !== null &&
         line !== kept &&
@@ -684,31 +748,52 @@ export function buildEverydayExport(
           `${value.itemName}${reference}: ${decimal(value.amountCents)}${value.differenceNote ? `. ${value.differenceNote}` : ""}`,
         );
       }
+      if (!counts) {
+        remarks.push({
+          year,
+          text: `${quoted(value.itemName)} was on ${nameOf(filing.personId)}'s return with ${decimal(value.amountCents)}, but not on a line that is certain. The amount is in the notes of the return. After the import, check its line under “What was filed”.`,
+        });
+      }
       tally("Amounts on filed returns");
     }
-    if (values.length > 0) {
-      // The list is the whole return, so what the person had on another line was not on it.
-      for (const item of data.taxItems) {
+    if (filing.kind === "original_return" && filing.status !== "preparing") {
+      const person = nameOf(filing.personId);
+      const unsaid = data.taxItems.filter((item) => {
         const line = lineOf(item);
-        if (
+        return (
           item.taxYearId === filing.taxYearId &&
           item.personId === filing.personId &&
-          line !== null &&
+          (item.actualAmountCents ?? 0) !== 0 &&
           line !== kept &&
-          !amounts.has(line) &&
-          (item.actualAmountCents ?? 0) !== 0
-        ) {
-          amounts.set(line, 0);
-          remarks.push({
-            year,
-            text: `${quoted(item.name)} is not among the amounts that ${nameOf(filing.personId)}'s return was filed with. The return says 0.00 on line ${line}.`,
-          });
-        }
+          !values.some(({ taxItemId }) => taxItemId === item.id)
+        );
+      });
+      if (values.length === 0) {
+        remarks.push({
+          year,
+          text: `Taxbook doesn't know what ${person}'s return was filed with. Everyday OS copies what is there for the year, so compare it with the return itself.`,
+        });
+      } else if (unsaid.length > 0) {
+        const list = unsaid
+          .map(
+            (item) => `${item.name}: ${decimal(item.actualAmountCents ?? 0)}`,
+          )
+          .join("\n");
+        absent = `Not among the filed amounts in the old Taxbook:\n${list}`;
+        remarks.push({
+          year,
+          text: `These were not among the amounts that ${person}'s return was filed with. Everyday OS copies what is there now, so compare them with the return itself:`,
+          full: list,
+        });
       }
     }
     return {
       amounts,
-      text: texts.length > 0 ? `Filed amounts:\n${texts.join("\n")}` : null,
+      text: joined([
+        texts.length > 0 &&
+          `Filed amounts in the old Taxbook:\n${texts.join("\n")}`,
+        absent,
+      ]),
     };
   };
 
@@ -732,6 +817,21 @@ export function buildEverydayExport(
       notes,
     });
     attach(year, id, filingFiles.get(filing.id));
+  };
+
+  // What came later is only imported with the return it is about.
+  const returnOf = (filing: Filing) => {
+    const original = data.filings.find(
+      (one) =>
+        one.kind === "original_return" &&
+        one.taxYearId === filing.taxYearId &&
+        one.personId === filing.personId,
+    );
+    return original &&
+      original.status !== "preparing" &&
+      canFile(yearOf.get(original.taxYearId)!)
+      ? `filing-${original.id}`
+      : null;
   };
 
   for (const filing of data.filings) {
@@ -824,6 +924,7 @@ export function buildEverydayExport(
           id: `filing-${filing.id}`,
           year,
           person,
+          return: returnOf(filing),
           // Taxbook doesn't say which of CRA's two ways it was, so the import asks.
           type: `Adjustment: ${reason}`.slice(0, maxTitle),
           date: filing.submissionDate,
@@ -869,15 +970,25 @@ export function buildEverydayExport(
         id,
         year,
         person,
+        return: returnOf(filing),
         type: assessment.kind,
         date,
-        amount: optional(assessment.assessedResultCents),
-        notes: fitting(year, `${person}'s assessment`, notes),
+        amount: isNotice ? optional(assessment.assessedResultCents) : null,
+        notes: fitting(
+          year,
+          `${person}'s assessment`,
+          joined([
+            !isNotice && assessment.assessedResultCents !== null
+              ? `Result in the old Taxbook: ${refund(assessment.assessedResultCents)}`
+              : null,
+            notes,
+          ]),
+        ),
       });
       if (!isNotice && assessment.assessedResultCents !== null) {
         remarks.push({
           year,
-          text: `${person}'s reassessment of ${date} says ${refund(assessment.assessedResultCents)}. Everyday OS takes that as what the whole year comes to. Correct it if it was only the change.`,
+          text: `${person}'s reassessment of ${date} says ${refund(assessment.assessedResultCents)}, but not whether that is the whole year or only the change. It is in the notes. Enter what the whole year comes to in Everyday OS.`,
         });
       }
     } else {
@@ -918,6 +1029,7 @@ export function buildEverydayExport(
     const paycheques = data.paycheques
       .filter(({ employmentId }) => employmentId === employment.id)
       .sort((one, other) => one.payDate.localeCompare(other.payDate));
+    const typedRows: Row[] = [];
     for (const paycheque of paycheques) {
       if (paycheque.syncedFromTenure) {
         tally("Paycheques", "Copied from Tenure");
@@ -926,15 +1038,15 @@ export function buildEverydayExport(
       tally("Paycheques", "Typed in here, so listed to check in Tenure");
       const inParts =
         paycheque.federalIncomeTaxCents + paycheque.manitobaIncomeTaxCents > 0;
-      typedPaychecks.push({
-        job: employment.employerName,
-        person,
+      typedRows.push({
         pay_date: paycheque.payDate,
         gross: decimal(paycheque.grossPayCents),
         ...Object.fromEntries(
-          deductionColumns.map(([column, field]) => [
+          // A zero that the job has a field for was entered. The others are only empty columns.
+          deductionColumns.map(([column, field, enabled]) => [
             column,
-            paycheque[field] === 0 || (inParts && column === "income_tax")
+            (paycheque[field] === 0 && !employment[enabled]) ||
+            (inParts && column === "income_tax")
               ? null
               : decimal(paycheque[field]),
           ]),
@@ -942,15 +1054,20 @@ export function buildEverydayExport(
         net: decimal(paycheque.netPayCents),
       });
     }
-    const typed = paycheques.filter((one) => !one.syncedFromTenure).length;
-    tally("Employments", "Jobs, which come from Tenure");
+    if (typedRows.length > 0) {
+      typedPaychecks.push({
+        file: `_paycheques ${year} ${fileNamePart(employment.employerName)}, ${fileNamePart(person ?? "")} (${employment.id}).csv`,
+        rows: typedRows,
+      });
+    }
+    tally("Jobs", "They come from Tenure");
     const total = (field: (typeof deductionColumns)[number][1]) =>
       decimal(sum(paycheques.map((one) => one[field])));
     return {
       year,
       isLinked: employment.tenureEmploymentId !== null,
       text: [
-        `${person}, ${employment.employerName}: ${paycheques.length} paycheques, ${typed} typed in here`,
+        `${person}, ${employment.employerName}, paid ${payFrequencyLabels[employment.payFrequency].toLowerCase()}${employment.endDate ? ` until ${employment.endDate}` : ""}: ${paycheques.length} paycheques, ${typedRows.length} typed in here`,
         `gross ${decimal(sum(paycheques.map((one) => one.grossPayCents)))}`,
         `income tax ${total("incomeTaxCents")}`,
         `CPP ${total("cppCents")}`,
@@ -1013,6 +1130,13 @@ export function buildEverydayExport(
     tax_return_events: events,
     documents,
   };
+  for (const one of tallies.values()) {
+    const unseen = one.there - one.taken - sum([...one.not.values()]);
+    if (unseen !== 0) {
+      one.not.set("NOT LOOKED AT. Don't rely on this export", unseen);
+    }
+  }
+  const rows = sum(Object.values(tables).map(({ length }) => length));
 
   // What was there against what is in the files, without what comes from Tenure.
   const before = sum(
@@ -1036,12 +1160,34 @@ export function buildEverydayExport(
       tallies: [...tallies.values()],
       remarks,
       typedPaychecks,
-      people: data.people.map(({ name }) => name),
+      tooLarge:
+        rows > maxRows || files.length > maxFiles
+          ? `The export has ${rows} rows and ${files.length} files, and one import takes ${maxRows} rows and ${maxFiles} files. It has to be split before it can be imported.`
+          : null,
+      dropped: notCarried(data),
+      people: inOrder.map(({ id }) => people.get(id) ?? ""),
       pay: pay.sort((one, other) => one.year - other.year),
       before,
       after,
     }),
   };
+}
+
+/** What is only how Taxbook itself was set up, or a state Everyday OS works out. */
+function notCarried(data: TaxbookData) {
+  const [home] = data.households;
+  const active = data.taxYears.find(({ isActive }) => isActive);
+  const statuses = [...groupBy(data.taxDocuments, ({ status }) => status)]
+    .map(([status, own]) => `${own.length} ${status}`)
+    .join(", ");
+  return [
+    home && `The name of the household: ${home.name}`,
+    home?.tenureLastSyncAt &&
+      `When paycheques were last copied from Tenure: ${home.tenureLastSyncAt}. Later ones are only there`,
+    active && `The active year: ${active.year}. There is none in Everyday OS`,
+    statuses &&
+      `The status of tax documents: ${statuses}. There, one with a file is received`,
+  ].filter((line) => typeof line === "string");
 }
 
 const heading = (text: string) => `${text}\n${"=".repeat(text.length)}`;
@@ -1053,6 +1199,8 @@ function reportText({
   tallies,
   remarks,
   typedPaychecks,
+  tooLarge,
+  dropped,
   people,
   pay,
   before,
@@ -1061,7 +1209,9 @@ function reportText({
   tables: Record<string, Row[]>;
   tallies: Tally[];
   remarks: { year: number; text: string; full?: string }[];
-  typedPaychecks: Row[];
+  typedPaychecks: EverydayExport["typedPaychecks"];
+  tooLarge: string | null;
+  dropped: string[];
   people: string[];
   pay: { year: number; isLinked: boolean; text: string }[];
   before: number;
@@ -1081,7 +1231,7 @@ function reportText({
   ]
     .sort(([one], [other]) => one - other)
     .flatMap(([year, ofYear]) => [
-      String(year),
+      `${year}: ${count(ofYear.length, "amount")} and slips, ${count((tables.documents ?? []).filter(({ file }) => String(file).startsWith(`files/${year}/`)).length, "file")}`,
       ...[...groupBy(ofYear, ({ line, slip }) => lineLabel(line, slip))]
         .sort(([one], [other]) => one.localeCompare(other))
         .map(([line, rows]) => {
@@ -1126,7 +1276,8 @@ function reportText({
       Object.entries(tables)
         .map(([name, rows]) => `${name}: ${count(rows.length, "row")}`)
         .join("\n"),
-      `People: ${people.join(", ")}. Each has to be called the same in Everyday OS. The import asks when it doesn't know a name.`,
+      ...(tooLarge ? [tooLarge] : []),
+      `People: ${people.join(", ")}. The import asks who it is when it doesn't know a name. Add them to your household there, in this order.`,
       heading("Totals to compare after the import"),
       totals.length > 0 ? totals.join("\n") : "There are no amounts.",
       heading("Pay to compare with Tenure"),
@@ -1139,13 +1290,23 @@ function reportText({
             .join("\n")
         : "There are no jobs.",
       typedPaychecks.length > 0
-        ? `${count(typedPaychecks.length, "paycheque")} typed in here may be missing in Tenure. They are in _typed-paychecks.csv:\n${typedPaychecks
-            .map(
-              ({ job, person, pay_date, gross, net }) =>
-                `  ${pay_date} ${person}, ${job}: gross ${gross}, net ${net}`,
-            )
-            .join("\n")}`
+        ? [
+            "These paycheques were typed in here and may be missing in Tenure. Each file can be imported on the page of its job, once the underscore is taken off its name.",
+            ...typedPaychecks.map(({ file, rows }) =>
+              [
+                file,
+                ...rows.map(
+                  ({ pay_date, gross, net }) =>
+                    `  ${pay_date}: gross ${gross}, net ${net}`,
+                ),
+              ].join("\n"),
+            ),
+          ].join("\n")
         : "Every paycheque was copied from Tenure.",
+      heading("Not taken over, because it works differently there"),
+      dropped.length > 0
+        ? dropped.map((line) => `- ${line}.`).join("\n")
+        : "Nothing.",
       heading("To check or to enter by hand"),
       once.length > 0
         ? [...groupBy(once, ({ year }) => year)]
