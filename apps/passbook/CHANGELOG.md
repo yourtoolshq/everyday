@@ -11,6 +11,11 @@ User-visible changes only. See [DEVELOPMENT.md](../../DEVELOPMENT.md) for change
 
 ### Added
 
+- **Export for Everyday OS:** `pnpm export:everyday` makes a ZIP from a backup
+  that Everyday OS can import: accounts with their banks and owners, statements,
+  investment details, terms, activities and every original file. It reports how
+  many of each there were, what it left out and why, and what to compare
+  afterwards.
 - **Investment statement details:** For investment, TFSA, RRSP, and FHSA accounts,
   optionally record statement-reported opening and closing values, cash, and
   stock/ETF/mutual-fund holdings beside the PDF, save drafts, and mark facts as
