@@ -6,6 +6,8 @@ User-visible changes only. See [DEVELOPMENT.md](../../DEVELOPMENT.md) for change
 
 ### Added
 
+- `export-everyday` makes a ZIP from a backup that Everyday OS can import: tax items, records, tax documents, self-employment, returns, assessments, CRA documents and every original file. It reports how many of each there were and what it left out, and lists the paycheques that were typed in here.
+
 ### Changed
 
 - File upload progress uses a thinner bar.

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+script=/app/apps/taxbook/scripts/export-everyday.cjs
+if [ "$(id -u)" = "0" ]; then
+  exec su-exec nextjs node "$script" "$@"
+fi
+exec node "$script" "$@"
