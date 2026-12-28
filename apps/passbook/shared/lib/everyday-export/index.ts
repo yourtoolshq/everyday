@@ -1,5 +1,7 @@
+import type { AccountTerms } from "~/lib/account-terms";
 import type {
-  NamedInstrument,
+  Instrument,
+  NamedHolding,
   Snapshot,
 } from "~/lib/everyday-export/investments";
 import type { Remark, Row, Tally } from "~/lib/everyday-export/shared";
@@ -17,7 +19,7 @@ import {
   accountCurrency,
   currencies,
   describeDetails,
-  nameInstruments,
+  nameHoldings,
   statementDetails,
 } from "~/lib/everyday-export/investments";
 import { reportText } from "~/lib/everyday-export/report";
@@ -28,6 +30,7 @@ import {
   fitted,
   groupBy,
   joined,
+  nameKey,
   periodDays,
   quoted,
   uniqueNames,
@@ -139,9 +142,34 @@ const byCreation = (
   one.createdAt.localeCompare(other.createdAt) ||
   one.id.localeCompare(other.id);
 
-const sumCents = (amounts: (string | null)[]) =>
-  amounts.reduce((sum, one) => sum + Math.round(Number(one ?? 0) * 100), 0);
-const decimal = (cents: number) => (cents / 100).toFixed(2);
+type Stated = {
+  key: string;
+  start: string;
+  end: string;
+  contributions: string | null;
+  withdrawals: string | null;
+};
+
+/** As Everyday OS adds up a year: no month twice, and of two for one month the longer counts. */
+function yearly(rows: Stated[], what: "contributions" | "withdrawals") {
+  const kept: Stated[] = [];
+  const months = ({ start, end }: Stated) =>
+    Number(end.slice(5, 7)) - Number(start.slice(5, 7));
+  for (const row of [...rows].sort(
+    (one, other) => months(other) - months(one),
+  )) {
+    const isCounted = kept.some(
+      (one) => one.start <= row.end && row.start <= one.end,
+    );
+    if (row[what] !== null && !isCounted) kept.push(row);
+  }
+  if (kept.length === 0) return "none entered";
+  const cents = kept.reduce(
+    (sum, row) => sum + Math.round(Number(row[what]) * 100),
+    0,
+  );
+  return (cents / 100).toFixed(2);
+}
 
 export function buildEverydayExport(
   data: PassbookData,
@@ -207,11 +235,18 @@ export function buildEverydayExport(
         (one, other) =>
           one.sortOrder - other.sortOrder || byCreation(one, other),
       )
-      // Several owners are separated by a semicolon there.
-      .map(({ id, displayName }) => [
-        id,
-        uniquePerson(displayName.trim().replaceAll(";", ",")),
-      ]),
+      .map(({ id, displayName }) => {
+        // Several owners are separated by a semicolon or a new line there.
+        const name = displayName.trim().replace(/\s*[;\n\r]+\s*/g, ", ");
+        const unique = uniquePerson(words(name) ?? "Person");
+        if (unique !== displayName.trim()) {
+          remarks.push({
+            of: "People",
+            text: `${quoted(displayName)} is called ${quoted(unique)} in the export. Choose who it is when the import asks.`,
+          });
+        }
+        return [id, unique];
+      }),
   );
   for (const person of people.values()) {
     tables.household.push({ person });
@@ -226,19 +261,23 @@ export function buildEverydayExport(
     const address = website?.trim() ?? "";
     const link = /^https?:\/\//i.test(address) ? address : `https://${address}`;
     const isLink = /^https?:\/\/[^\s/?#]+\.[^\s]+$/i.test(link);
+    const said = joined([
+      address && !isLink && `Website: ${address}`,
+      notes?.trim(),
+    ]);
+    const fittedNotes = fitted(said || null, 2_000);
+    if (fittedNotes.cut) {
+      remarks.push({
+        of: "Banks",
+        text: `The notes of ${quoted(name)} are too long. In full:`,
+        full: said,
+      });
+    }
     tables.organizations.push({
       id,
       name: words(name),
       website: address && isLink ? link : null,
-      notes: words(
-        fitted(
-          joined([
-            address && !isLink && `Website: ${address}`,
-            notes?.trim(),
-          ]) || null,
-          2_000,
-        ).text,
-      ),
+      notes: words(fittedNotes.text),
     });
     tally("Banks");
     if (iconFileId && missingFiles.has(iconFileId)) {
@@ -249,9 +288,7 @@ export function buildEverydayExport(
     }
   }
   const sameBanks = [
-    ...groupBy(data.institutions, ({ name }) =>
-      name.trim().replace(/\s+/g, " ").toLowerCase(),
-    ).values(),
+    ...groupBy(data.institutions, ({ name }) => nameKey(name)).values(),
   ].filter((same) => same.length > 1);
   for (const same of sameBanks) {
     remarks.push({
@@ -293,7 +330,7 @@ export function buildEverydayExport(
     data.investmentInstrumentIdentifiers,
     ({ instrumentId }) => instrumentId,
   );
-  const instruments = nameInstruments(
+  const holdings = nameHoldings(
     [...data.investmentInstruments].sort(byCreation).map((instrument) => ({
       ...instrument,
       identifiers: [...(identifiersOf.get(instrument.id) ?? [])].sort(
@@ -396,8 +433,8 @@ export function buildEverydayExport(
       const details = detailsOf.get(id);
       return details?.isSaved && details.snapshot ? [details.snapshot] : [];
     });
-    const { currency: stated, others } = accountCurrency(saved);
-    const currency = stated ?? "CAD";
+    const { currency: said, others } = accountCurrency(saved);
+    const currency = said ?? "CAD";
     if (others.length > 0) {
       remark(
         `Its statements have amounts in ${[currency, ...others].join(" and ")}. An account has one currency there, and this one gets ${currency}.`,
@@ -426,7 +463,7 @@ export function buildEverydayExport(
     if (suffix.length > digits.length) {
       remark("Only the last 4 characters of its number are kept.");
     }
-    if (name !== account.displayName.trim()) {
+    if (nameKey(name) !== nameKey(account.displayName)) {
       remark(
         `It is called ${quoted(name)}, because another account of the bank has the same name and number.`,
       );
@@ -551,11 +588,12 @@ export function buildEverydayExport(
     const addTerms = (
       id: string,
       startsOn: string,
-      entry: (typeof history)[number] | typeof currentTerms,
+      entry: AccountTerms,
       own: string | null,
       discussedIn: string | null,
     ) => {
-      const read = termsRow(normalizeAccountTerms(entry), startsOn);
+      // As it was typed: Passbook's own reading makes 525 of "5,25".
+      const read = termsRow(entry, startsOn, currency);
       if (read.unclear.length > 0) {
         remark(
           `In the terms from ${startsOn}, this is only in the notes, because it is not clearly a rate, an amount or a day after they start. Enter it there if you can.`,
@@ -572,6 +610,7 @@ export function buildEverydayExport(
       tables.account_terms.push({
         id,
         account: account.id,
+        currency,
         ...read.row,
         discussed_in: discussedIn,
         notes: words(notes.text),
@@ -601,7 +640,16 @@ export function buildEverydayExport(
         tally("Entries of terms", "A later entry of the same day replaces it");
         remark(
           `There were several entries of terms for ${startsOn}. The last one counts. An earlier one said:`,
-          joined([...describeTerms(one), one.notes?.trim()]) || "Nothing",
+          joined([
+            ...describeTerms(one),
+            one.notes?.trim(),
+            ...ownDocuments
+              .filter(({ termsSnapshotId }) => termsSnapshotId === one.id)
+              .map(
+                ({ title: file }) =>
+                  `Its file, now with the last entry: ${file}`,
+              ),
+          ]) || "Nothing",
         );
       }
       const [first, ...more] = linked.filter(({ id }) =>
@@ -622,7 +670,7 @@ export function buildEverydayExport(
       addTerms(
         `terms-${account.id}`,
         startsOn,
-        currentTerms,
+        account,
         "Passbook did not say since when these apply.",
         null,
       );
@@ -638,21 +686,9 @@ export function buildEverydayExport(
         joined(describeTerms(currentTerms)) || "None",
       );
     }
-    if (
-      currency !== "CAD" &&
-      tables.account_terms.some(
-        (row) =>
-          row.account === account.id && (row.credit_limit ?? row.yearly_fee),
-      )
-    ) {
-      remark(
-        `Its limit and fee are in ${currency} there, as its statements are. Passbook showed them in CAD.`,
-      );
-    }
-
     // Statements and other documents
 
-    const uniqueTotals: AccountSummary["years"] = [];
+    const stated: Stated[] = [];
     const listings: {
       period: string;
       end: string;
@@ -669,7 +705,12 @@ export function buildEverydayExport(
       const label = documentTypeLabels[type];
       const fileNotes: string[] = [];
       const isThere = !missingFiles.has(fileId);
-      const isTooLarge = document.sizeBytes > maxFileBytes;
+      const refusal =
+        document.sizeBytes > maxFileBytes
+          ? "over 20 MB"
+          : document.sizeBytes === 0
+            ? "empty"
+            : null;
 
       const details = detailsOf.get(id);
       const draft = draftOf.get(id);
@@ -698,7 +739,7 @@ export function buildEverydayExport(
             isSaved
               ? `The investment details of ${called} are not taken over, because it has no period. In full:`
               : `The investment details of ${called} are still a draft, so they are not taken over. Save them in Passbook and make a new backup, or enter them there:`,
-            describeDetails(snapshot, instruments),
+            describeDetails(snapshot, holdings),
           );
         }
         if (snapshot && !reason) {
@@ -708,12 +749,13 @@ export function buildEverydayExport(
           const read = statementDetails(snapshot, {
             periodKey: period!,
             currency,
-            instruments,
+            holdings,
           });
           tables.statements.push({
             id,
             account: account.id,
             period,
+            currency,
             ...read.amounts,
           });
           tables.statement_holdings.push(
@@ -724,10 +766,11 @@ export function buildEverydayExport(
             remark(`In ${called}: ${read.changed.join("; ")}.`);
           }
           const { contributions, withdrawals } = read.amounts;
-          uniqueTotals.push({
-            year: period!.slice(0, 4),
-            contributions: String(contributions ?? ""),
-            withdrawals: String(withdrawals ?? ""),
+          stated.push({
+            key: period!,
+            ...days!,
+            contributions: contributions == null ? null : String(contributions),
+            withdrawals: withdrawals == null ? null : String(withdrawals),
           });
           const listed = [
             ...read.holdings.map(({ name, gone }) => ({ name, gone: !!gone })),
@@ -756,7 +799,7 @@ export function buildEverydayExport(
         tally("Unfinished entries", "Unfinished");
         remark(
           `Someone started to enter investment details for ${called} and did not save them. Save them in Passbook and make a new backup, or enter them there:`,
-          describeDetails(draftSnapshot(draft), instruments),
+          describeDetails(draftSnapshot(draft), holdings),
         );
       }
       if (period && (!details?.isSaved || !details.snapshot)) {
@@ -800,6 +843,14 @@ export function buildEverydayExport(
       } else if (type === "statement") {
         remark(
           `The statement ${quoted(document.title)} has no period, so it is with the account’s documents. Add it to its period there.`,
+        );
+      }
+      const ownTerms =
+        event?.termsSnapshotId && keptTerms.get(event.termsSnapshotId);
+      if (terms && record === event?.id && terms !== ownTerms) {
+        const startsOn = history.find((one) => one.id === terms)?.effectiveDate;
+        remark(
+          `The file ${quoted(document.title)} is with the activity ${quoted(event.title)}, and no longer linked to the terms from ${startsOn}.`,
         );
       }
       if (periodKey && !period) {
@@ -860,11 +911,11 @@ export function buildEverydayExport(
         date,
         notes: notes.text,
       });
-      if (isTooLarge) {
-        tally("Files", "Over 20 MB");
-        tally(what, "Its file is over 20 MB");
+      if (refusal) {
+        tally("Files", refusal === "empty" ? "Empty" : "Over 20 MB");
+        tally(what, `Its file is ${refusal}`);
         remark(
-          `The file ${quoted(document.title)} is over 20 MB, which is more than a document can have there. It is in the ZIP as ${path}, but the import refuses it. Make it smaller and add it by hand.${period ? ` Until then ${period} shows as missing.` : ""}${notes.text ? " Its notes:" : ""}`,
+          `The file ${quoted(document.title)} is ${refusal}, so the import refuses it. It is in the ZIP as ${path}.${refusal === "empty" ? "" : " A document there can have 20 MB. Make it smaller and add it by hand."}${period ? ` Until then ${period} shows as missing.` : ""}${notes.text ? " Its notes:" : ""}`,
           notes.text ?? undefined,
         );
       } else {
@@ -896,6 +947,17 @@ export function buildEverydayExport(
     if (left.length > 0) {
       remark(
         `The newest statement with holdings (${inTime.at(-1)!.period}) doesn’t list ${left.map(([one, period]) => `${quoted(one)} (last on ${period})`).join(", ")}. Everyday OS shows them as still held. Mark what is sold as no longer held, and enter 0 for cash that is gone.`,
+      );
+    }
+    const overlapping = stated.filter((one) =>
+      stated.some(
+        (other) =>
+          other !== one && other.start <= one.start && one.end <= other.end,
+      ),
+    );
+    if (overlapping.length > 0) {
+      remark(
+        `Its statements for ${overlapping.map(({ key }) => key).join(", ")} are within a longer one that has amounts too. No month is counted twice, there or in the totals above: the longer one counts.`,
       );
     }
     const lengths = new Set(
@@ -941,7 +1003,7 @@ export function buildEverydayExport(
     summaries.push({
       name: title,
       facts: [
-        `${accountTypeLabels[account.accountType]}, ${currency}${stated ? "" : " (assumed)"}, of ${owners.join(" and ")}${closedOn ? `, closed ${closedOn}` : ""}`,
+        `${accountTypeLabels[account.accountType]}, ${currency}${said ? "" : " (assumed)"}, of ${owners.join(" and ")}${closedOn ? `, closed ${closedOn}` : ""}`,
         [
           count(own(tables.statements), "statement"),
           count(
@@ -954,24 +1016,18 @@ export function buildEverydayExport(
         ].join(", "),
       ],
       missing: missing.map(({ periodKey }) => periodKey),
-      years: [...groupBy(uniqueTotals, ({ year }) => year)]
+      years: [...groupBy(stated, ({ key }) => key.slice(0, 4))]
         .sort(([one], [other]) => other.localeCompare(one))
-        .map(([year, rows]) => {
-          const sum = (key: "contributions" | "withdrawals") =>
-            rows.some((row) => row[key] !== "")
-              ? decimal(sumCents(rows.map((row) => row[key])))
-              : "none entered";
-          return {
-            year,
-            contributions: sum("contributions"),
-            withdrawals: sum("withdrawals"),
-          };
-        }),
+        .map(([year, rows]) => ({
+          year,
+          contributions: yearly(rows, "contributions"),
+          withdrawals: yearly(rows, "withdrawals"),
+        })),
     });
   }
 
-  for (const instrument of instruments.values()) {
-    const isListed = listedInstruments.has(instrument.id);
+  for (const { id } of data.investmentInstruments) {
+    const isListed = listedInstruments.has(id);
     tally("Stocks and funds", isListed ? null : "On no saved statement");
   }
 
@@ -984,7 +1040,10 @@ export function buildEverydayExport(
       one.not.set("NOT LOOKED AT. Don’t rely on this export", one.there - seen);
     }
   }
-  const rows = Object.values(tables).reduce((sum, own) => sum + own.length, 0);
+  const filled = Object.values(tables).filter((own) => own.length > 0);
+  const rows = filled.reduce((sum, own) => sum + own.length, 0);
+  // The import counts the CSVs too, and not the icons, whose names start with "_".
+  const entries = filled.length + tables.documents.length;
   const bytes = data.documents.reduce(
     (sum, { sizeBytes }) => sum + sizeBytes,
     0,
@@ -1000,8 +1059,8 @@ export function buildEverydayExport(
       summaries,
       today,
       tooLarge:
-        rows > maxRows || files.length > maxFiles || bytes > maxImportBytes
-          ? `The export has ${rows} rows and ${files.length} files of ${Math.ceil(bytes / 1024 ** 2)} MB, and one import takes ${maxRows} rows, ${maxFiles} files and 2 GB.`
+        rows > maxRows || entries > maxFiles || bytes > maxImportBytes
+          ? `The export has ${rows} rows and ${entries} files of ${Math.ceil(bytes / 1024 ** 2)} MB, and one import takes ${maxRows} rows, ${maxFiles} files and 2 GB.`
           : null,
       dropped: [
         ...data.households.map(
@@ -1015,8 +1074,17 @@ export function buildEverydayExport(
       ].filter((line) => typeof line === "string"),
       people: [...people.values()],
       banks: data.institutions.map(({ name }) => name),
-      instruments: [...instruments.values()].map((instrument) =>
-        instrumentText(instrument, data, listedInstruments.has(instrument.id)),
+      instruments: [...holdings.values()].flatMap((holding) =>
+        holding.instrument
+          ? [
+              instrumentText(
+                holding,
+                holding.instrument,
+                data,
+                listedInstruments.has(holding.instrument.id),
+              ),
+            ]
+          : [],
       ),
     }),
   };
@@ -1050,11 +1118,12 @@ const kindLabels = {
 
 /** What of a stock or fund has no field there. */
 function instrumentText(
-  instrument: NamedInstrument,
+  { name, symbol, currency, besides }: NamedHolding,
+  instrument: Instrument,
   data: PassbookData,
   isListed: boolean,
 ) {
-  const { id, name, symbol, currency, kind, notes, identifiers } = instrument;
+  const { id, displayName, kind, notes, identifiers } = instrument;
   const printed = [
     ...new Set(
       data.investmentStatementPositions
@@ -1065,13 +1134,15 @@ function instrumentText(
             .join(", "),
         ),
     ),
-  ].filter((label) => label !== instrument.displayName);
+  ].filter((label) => label !== displayName);
   const facts = [
     kindLabels[kind],
     ...identifiers.map(
       ({ kind, value, namespace }) =>
         `${{ ticker: "ticker", fund_code: "fund code", isin: "ISIN", cusip: "CUSIP" }[kind] ?? kind} ${value}${namespace ? ` (${namespace})` : ""}`,
     ),
+    besides.size > 0 &&
+      `also ${[...besides.values()].map(quoted).join(" and ")}, because a statement had it in two currencies`,
     printed.length > 0 && `printed as ${printed.map(quoted).join(", ")}`,
     notes?.trim() && `notes: ${notes.trim()}`,
   ].filter(Boolean);

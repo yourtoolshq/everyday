@@ -51,6 +51,7 @@ export function periodDays(key: string) {
   const match = /^(\d{4})(?:-(\d{2})|-Q([1-4]))?$/.exec(key);
   if (!match) return null;
   const [, year = "", month, quarter] = match;
+  if (year < "1900" || year > "2099") return null;
   const first = month ? Number(month) : quarter ? Number(quarter) * 3 - 2 : 1;
   const months = month ? 1 : quarter ? 3 : 12;
   if (first < 1 || first > 12) return null;
@@ -85,19 +86,21 @@ export const fileNamePart = (text: string) =>
     .replace(/^[._ ]+|[. ]+$/g, "")
     .slice(0, 100) || "File";
 
-/** Gives the second of two equal names a number, because the import would take them for one. */
+/** Two names that the import takes for one. */
+export const nameKey = (name: string) =>
+  name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+
+/** Gives the second of two equal names one of its `others`, or else a number. */
 export function uniqueNames() {
   const taken = new Set<string>();
-  return (name: string, beside = "") => {
-    let unique = name;
-    for (
-      let copy = 2;
-      taken.has(`${beside} ${unique.toLowerCase()}`);
-      copy += 1
-    ) {
+  return (name: string, beside = "", others: string[] = []) => {
+    const keyOf = (one: string) => `${nameKey(beside)} ${nameKey(one)}`;
+    let unique =
+      [name, ...others].find((one) => !taken.has(keyOf(one))) ?? name;
+    for (let copy = 2; taken.has(keyOf(unique)); copy += 1) {
       unique = `${name} (${copy})`;
     }
-    taken.add(`${beside} ${unique.toLowerCase()}`);
+    taken.add(keyOf(unique));
     return unique;
   };
 }

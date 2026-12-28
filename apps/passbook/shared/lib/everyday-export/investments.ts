@@ -8,10 +8,13 @@ import type {
 } from "~/modules/investment-statements/domain/snapshot-dto";
 import type { InstrumentKind } from "~/modules/investments/domain/enums";
 import {
+  groupBy,
   joined,
+  nameKey,
   periodDays,
   quoted,
   uniqueNames,
+  words,
 } from "~/lib/everyday-export/shared";
 import { summaryFieldLabels } from "~/modules/investment-statements/domain/entry-preferences";
 
@@ -45,11 +48,36 @@ export type Instrument = {
   identifiers: { kind: string; value: string; namespace: string | null }[];
 };
 
-export type NamedInstrument = Instrument & {
+/** What something held is called there, and what it is priced in. */
+export type NamedHolding = {
   name: string;
   symbol: string | null;
   currency: string;
+  /** Null for a line that no stock or fund was chosen for. */
+  instrument: Instrument | null;
+  /**
+   * What it is called when a statement values it in another currency. A statement there lists each
+   * holding once, so one that had a line in two currencies is two holdings, on every statement.
+   */
+  besides: Map<string, string>;
 };
+
+/** Which holding a line is about: its stock or fund, or else what the statement printed. */
+export const holdingKey = ({
+  instrumentId,
+  sourceLabel,
+  sourceSeries,
+  sourceIdentifier,
+}: Pick<
+  PositionInput,
+  "instrumentId" | "sourceLabel" | "sourceSeries" | "sourceIdentifier"
+>) =>
+  instrumentId ??
+  JSON.stringify(
+    [sourceLabel, sourceSeries, sourceIdentifier].map((text) =>
+      nameKey(text ?? ""),
+    ),
+  );
 
 const mostCommon = (values: string[]) => {
   const counts = new Map<string, number>();
@@ -59,51 +87,85 @@ const mostCommon = (values: string[]) => {
   )[0]?.[0];
 };
 
-/** What an instrument is called there: with its series, and apart from any other of that name. */
-export function nameInstruments(
+const withSeries = (name: string, series: string | null) => {
+  const parts = nameKey(name).split(/[\s,()-]+/);
+  const own = series?.trim();
+  if (!own || own.split(/\s+/).every((part) => parts.includes(nameKey(part)))) {
+    return name;
+  }
+  return `${name}, ${/series|class/i.test(own) ? "" : "Series "}${own}`;
+};
+
+/** Names everything that is held, the same on every statement and each one differently. */
+export function nameHoldings(
   instruments: Instrument[],
-  positions: PositionInput[],
-): Map<string, NamedInstrument> {
+  positions: (PositionInput & { snapshotId: string })[],
+): Map<string, NamedHolding> {
   const unique = uniqueNames();
-  return new Map(
-    instruments.map((instrument) => {
-      const { id, series, identifiers } = instrument;
-      const name = instrument.displayName.trim();
-      const has = (part: string) =>
-        name
-          .toLowerCase()
-          .split(/[\s,()-]+/)
-          .includes(part.toLowerCase());
-      const withSeries =
-        !series?.trim() || series.trim().split(/\s+/).every(has)
-          ? name
-          : `${name}, ${/series|class/i.test(series) ? "" : "Series "}${series.trim()}`;
-      const own = positions.filter(({ instrumentId }) => instrumentId === id);
-      const symbol =
-        ["ticker", "fund_code"]
-          .map((kind) => identifiers.find((one) => one.kind === kind)?.value)
-          .find((value) => value && value.length <= 40) ?? null;
-      // What it is priced in was said on each statement.
-      const priced = own.flatMap(({ unitPriceCurrency }) =>
-        unitPriceCurrency && isKnown(unitPriceCurrency)
-          ? [unitPriceCurrency]
-          : [],
-      );
-      const valued = own.flatMap(({ valueCurrency }) =>
-        isKnown(valueCurrency) ? [valueCurrency] : [],
-      );
-      const currency = mostCommon(priced) ?? mostCommon(valued) ?? "CAD";
-      return [
-        id,
-        {
-          ...instrument,
-          name: unique(withSeries.slice(0, 190), `${symbol} ${currency}`),
-          symbol,
-          currency,
-        },
-      ];
-    }),
+  const lines = groupBy(
+    positions.filter(({ lineKind }) => lineKind !== "cash"),
+    holdingKey,
   );
+  const named = new Map<string, NamedHolding>();
+  const add = (
+    key: string,
+    name: string,
+    symbol: string | null,
+    instrument: Instrument | null,
+    identifier: string | null,
+  ) => {
+    const own = lines.get(key) ?? [];
+    const known = (currencies: (string | null)[]) =>
+      currencies.flatMap((one) => (one !== null && isKnown(one) ? [one] : []));
+    // What it is priced in was said on each statement.
+    const currency =
+      mostCommon(known(own.map((line) => line.unitPriceCurrency))) ??
+      mostCommon(known(own.map((line) => line.valueCurrency))) ??
+      "CAD";
+    const short = (words(name) ?? "Holding").slice(0, 170);
+    const unlike = [identifier, currency, symbol]
+      .filter(Boolean)
+      .map((beside) => `${short} (${beside})`);
+    const unlikeName = unique(short, "", unlike);
+    const inSeveral = [...groupBy(own, ({ snapshotId }) => snapshotId).values()]
+      .map((same) => new Set(known(same.map((line) => line.valueCurrency))))
+      .some((currencies) => currencies.size > 1);
+    const others = inSeveral
+      ? new Set(known(own.map((line) => line.valueCurrency)))
+      : new Set<string>();
+    others.delete(currency);
+    named.set(key, {
+      name: unlikeName,
+      symbol,
+      currency,
+      instrument,
+      besides: new Map(
+        [...others]
+          .sort()
+          .map((other) => [other, unique(`${unlikeName} (${other})`)]),
+      ),
+    });
+  };
+  for (const instrument of instruments) {
+    const { id, displayName, series, identifiers } = instrument;
+    const symbol =
+      ["ticker", "fund_code"]
+        .map((kind) => identifiers.find((one) => one.kind === kind)?.value)
+        .find((value) => value && value.length <= 40) ?? null;
+    add(id, withSeries(displayName.trim(), series), symbol, instrument, null);
+  }
+  for (const [key, [line]] of lines) {
+    if (named.has(key) || !line) continue;
+    const { sourceLabel, sourceSeries, sourceIdentifier } = line;
+    add(
+      key,
+      withSeries(sourceLabel.trim(), sourceSeries),
+      null,
+      null,
+      sourceIdentifier,
+    );
+  }
+  return named;
 }
 
 /** The currency an account's statements say it is in. Null when they don't. */
@@ -141,7 +203,7 @@ const moneyFields = Object.keys(summaryFieldLabels) as SummaryField[];
 /** Everything someone entered, for a list of what was not taken over. */
 export function describeDetails(
   { valuationDate, notes, totals, positions }: Snapshot,
-  instruments: ReadonlyMap<string, { name: string }>,
+  named: ReadonlyMap<string, { name: string }>,
 ) {
   return joined([
     `Values on ${valuationDate}`,
@@ -156,9 +218,8 @@ export function describeDetails(
         : [];
     }),
     ...positions.map((position) => {
-      const { instrumentId, sourceLabel, valueCurrency } = position;
-      const name =
-        (instrumentId && instruments.get(instrumentId)?.name) ?? null;
+      const { sourceLabel, valueCurrency } = position;
+      const name = named.get(holdingKey(position))?.name;
       const values = [
         position.quantity && `${position.quantity} units`,
         position.marketValue &&
@@ -180,12 +241,12 @@ export function statementDetails(
   {
     periodKey,
     currency,
-    instruments,
+    holdings: named,
   }: {
     periodKey: string;
     /** The account's. */
     currency: string;
-    instruments: ReadonlyMap<string, NamedInstrument>;
+    holdings: ReadonlyMap<string, NamedHolding>;
   },
 ) {
   const { totals, positions, valuationDate, coverageStart, coverageEnd } =
@@ -291,13 +352,35 @@ export function statementDetails(
       (cash.get(line.valueCurrency) ?? new Exact(0)).plus(value),
     );
   }
-  for (const { currency: of, cash: said } of totals) {
+  for (const line of cashLines) {
+    const rest = [
+      line.bookCost &&
+        `book value ${line.bookCost} ${line.bookCostCurrency ?? line.valueCurrency}`,
+      line.unitPrice &&
+        `price ${line.unitPrice} ${line.unitPriceCurrency ?? line.valueCurrency}`,
+    ].filter(Boolean);
+    if (rest.length > 0) notes.push(`${line.sourceLabel}: ${rest.join(", ")}`);
+  }
+  // A line of cash says it best, then the part of the account in that currency, then the whole.
+  const partsFirst = [...totals].sort(
+    (one, other) =>
+      Number(one.scope === "account_total") -
+      Number(other.scope === "account_total"),
+  );
+  for (const { currency: of, scope, cash: said } of partsFirst) {
     const value = number(said);
     if (value === null) continue;
     const listed = cash.get(of);
-    if (listed === undefined && isKnown(of)) cash.set(of, value);
-    else if (!listed?.eq(value)) {
-      notes.push(`Cash at the top of the statement: ${said} ${of}`);
+    if (listed === undefined && isKnown(of)) {
+      cash.set(of, value);
+    } else if (!listed?.eq(value)) {
+      const where = scope === "account_total" ? "the whole account" : `${of}`;
+      notes.push(`Cash for ${where}: ${said} ${of}`);
+      if (listed) {
+        changed.push(
+          `cash in ${of} is ${listed.toFixed()} and ${said}, of which the first is taken`,
+        );
+      }
     }
   }
   for (const [of, value] of cash) {
@@ -323,16 +406,12 @@ export function statementDetails(
   const lines: Line[] = [];
   for (const position of positions) {
     if (position.lineKind === "cash") continue;
-    const { sourceLabel, valueCurrency, sourceNote, sourcePage } = position;
-    const instrument = position.instrumentId
-      ? instruments.get(position.instrumentId)
-      : undefined;
-    const label = [sourceLabel.trim(), position.sourceSeries?.trim()]
-      .filter(Boolean)
-      .join(", ");
-    const name = instrument?.name ?? label.slice(0, 190);
+    const { valueCurrency, sourceNote, sourcePage } = position;
+    const holding = named.get(holdingKey(position))!;
+    const beside = holding.besides.get(valueCurrency);
+    const name = beside ?? holding.name;
     const say = (text: string) => notes.push(`${name}: ${text}`);
-    if (!instrument && position.sourceIdentifier) {
+    if (!holding.instrument && position.sourceIdentifier) {
       say(`identifier ${position.sourceIdentifier}`);
     }
     if (sourceNote?.trim()) {
@@ -347,10 +426,8 @@ export function statementDetails(
     };
     const line: Line = {
       name,
-      symbol: instrument?.symbol ?? null,
-      currency:
-        instrument?.currency ??
-        (isKnown(valueCurrency) ? valueCurrency : currency),
+      symbol: holding.symbol,
+      currency: beside === undefined ? holding.currency : valueCurrency,
       valueCurrency: isKnown(valueCurrency) ? valueCurrency : currency,
       bookCurrency: position.bookCostCurrency ?? valueCurrency,
       units: number(position.quantity),
@@ -383,35 +460,31 @@ export function statementDetails(
       if (!isWorkedOut) say(`price ${position.unitPrice} ${priceCurrency}`);
     }
 
-    const isSame = (one: Line) =>
-      one.name === line.name && one.symbol === line.symbol;
-    const same = lines.find(
-      (one) =>
-        isSame(one) &&
-        one.valueCurrency === line.valueCurrency &&
-        one.bookCurrency === line.bookCurrency,
-    );
-    if (same) {
-      // There, a statement lists each holding once.
-      const added = (one: Decimal | null, other: Decimal | null) =>
-        one && other ? one.plus(other) : null;
-      const before = [same.units, same.value].map(
-        (one) => one?.toFixed() ?? "?",
-      );
-      say(
-        `was on two lines, ${before.join(" units worth ")} and ${line.units?.toFixed() ?? "?"} units worth ${line.value?.toFixed() ?? "?"}`,
-      );
-      changed.push(`${quoted(name)} was on two lines, which are added up`);
-      same.units = added(same.units, line.units);
-      same.value = added(same.value, line.value);
-      same.book = added(same.book, line.book);
+    const same = lines.find((one) => one.name === name);
+    if (!same) {
+      lines.push(line);
       continue;
     }
-    if (lines.some(isSame)) {
-      line.name = `${name} (${line.valueCurrency})`;
-      line.currency = line.valueCurrency;
-    }
-    lines.push(line);
+    // There, a statement lists each holding once.
+    const added = (one: Decimal | null, other: Decimal | null) =>
+      one && other ? one.plus(other) : null;
+    const said = (one: Line) =>
+      [
+        `${one.units?.toFixed() ?? "?"} units`,
+        `worth ${one.value?.toFixed() ?? "?"}`,
+        one.book &&
+          `with a book value of ${one.book.toFixed()} ${one.bookCurrency}`,
+      ]
+        .filter(Boolean)
+        .join(" ");
+    say(`was on several lines: ${said(same)}, and ${said(line)}`);
+    changed.push(`${quoted(name)} was on several lines, which are added up`);
+    same.units = added(same.units, line.units);
+    same.value = added(same.value, line.value);
+    same.book =
+      same.bookCurrency === line.bookCurrency
+        ? added(same.book, line.book)
+        : null;
   }
 
   const holdings = lines.map((line): Row & { name: string } => {

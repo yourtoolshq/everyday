@@ -54,6 +54,8 @@ export const describeTerms = (terms: AccountTerms) =>
 export function termsRow(
   terms: AccountTerms,
   startsOn: string,
+  /** The account's. A limit or a fee was always in CAD here. */
+  currency: string,
 ): { row: Row; unclear: string[] } {
   const unclear: string[] = [];
   const read = <T>(
@@ -64,10 +66,17 @@ export function termsRow(
     if (!text) return null;
     const value = parse(text);
     if (value === null) {
-      unclear.push(`${accountTermsFieldLabels[field]}: ${text}`);
+      const inCad =
+        currency !== "CAD" &&
+        (field === "creditLimit" || field === "annualFee");
+      unclear.push(
+        `${accountTermsFieldLabels[field]}: ${text}${inCad ? " CAD" : ""}`,
+      );
     }
     return value;
   };
+  const readMoney = (text: string) =>
+    currency === "CAD" ? readAmount(text) : null;
   /** Nothing can end before the terms start. */
   const readEnd = (text: string) => {
     const day = dayOf(text);
@@ -89,8 +98,8 @@ export function termsRow(
       rate_basis: rate?.basis,
       promotional_rate: promotion,
       promotional_rate_ends_on: promotionEnds,
-      credit_limit: read("creditLimit", readAmount),
-      yearly_fee: read("annualFee", readAmount),
+      credit_limit: read("creditLimit", readMoney),
+      yearly_fee: read("annualFee", readMoney),
       term_ends_on: read("renewalDate", readEnd),
       insurance: words(terms.insurance),
     },

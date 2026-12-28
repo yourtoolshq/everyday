@@ -111,10 +111,10 @@ What it prints is also in the ZIP as `_report.txt`:
 How it maps what has no equal there:
 
 - An account has one currency there. It comes from the investment statements, and is CAD when they say none.
-- A rate is a number, or one beside the bank's prime rate. A limit or a fee is an amount. Any other text goes into the notes of the terms.
+- A rate is a number, or one beside the bank's prime rate. A limit or a fee is an amount in CAD. Any other text goes into the notes of the terms.
 - There is one entry of terms a day. The last one counts, and the report has the others.
 - An activity becomes a discussion. It is marked as resolved when it has a resolved date. Without one it is not marked as unresolved, because Passbook never said so.
-- A statement keeps its period, amounts, holdings and cash. A holding is called by its name with its series, and has its ticker or fund code. A book value of the whole account, income, a printed value change and notes go into the notes of the statement's file.
+- A statement keeps its period, amounts, holdings and cash. A holding is called by its name with its series, and has its ticker or fund code. One that had a line in two currencies on one statement becomes two. A book value of the whole account, income, a printed value change and notes go into the notes of the statement's file.
 - A holding with a quantity and a value of zero is no longer held.
 - Drafts of investment details are not taken over. Save them and make a new backup, or enter them there.
 - A file over 20 MB is in the ZIP, but Everyday OS refuses it.

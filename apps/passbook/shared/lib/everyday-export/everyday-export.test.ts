@@ -279,8 +279,14 @@ describe("terms", () => {
       percent: "-0.8",
     });
     expect(readRate("Prime")).toEqual({ basis: "prime", percent: "0" });
-    // "5,25" was once read as 525.
-    for (const text of ["525", "about 7%", "5.45% for a year", "-1"]) {
+    for (const text of [
+      "5,25",
+      "0,99",
+      "525",
+      "about 7%",
+      "5.45% for a year",
+      "-1",
+    ]) {
       expect(readRate(text)).toBeNull();
     }
     expect(readAmount("$1,500.50")).toBe("1500.50");
@@ -298,6 +304,7 @@ describe("terms", () => {
           createdAt: "2026-01-02T00:00:00.000Z",
           creditLimit: "7000",
           annualFee: "waived",
+          interestRate: "5,25",
           renewalDate: "2025-01-01",
         }),
         terms("t3", { effectiveDate: "2026-03-01" }),
@@ -314,7 +321,9 @@ describe("terms", () => {
         yearly_fee: null,
         term_ends_on: null,
         discussed_in: "call",
-        notes: "Annual fee: waived\nRenewal date: 2025-01-01",
+        // As it was typed, and not as the 525 that Passbook shows.
+        notes:
+          "Interest rate: 5,25\nAnnual fee: waived\nRenewal date: 2025-01-01",
       },
       { id: "t3", notes: "No terms from this day on." },
     ]);
@@ -365,6 +374,40 @@ describe("accounts and what happened", () => {
     ]);
     expect(report).toContain("It is closed, but has no closing day");
     expect(report).toContain("Missing in Passbook on 2026-05-15: 3 (2026-04");
+  });
+
+  it("gives people and accounts names that the import can't take for one", () => {
+    const person = empty.people[0]!;
+    const { tables, report } = build({
+      people: [
+        { ...person, id: "p1", displayName: "Person  A" },
+        { ...person, id: "p2", displayName: "person A" },
+        { ...person, id: "p3", displayName: "None" },
+        { ...person, id: "p4", displayName: "A; B" },
+      ],
+      institutions: [
+        ...empty.institutions,
+        { ...empty.institutions[0]!, id: "again", name: "EXAMPLE  bank" },
+      ],
+      ...owned(
+        account("a", { displayName: "Growth", identifierSuffix: "12ab" }),
+        account("b", { displayName: "growth", identifierSuffix: "12AB" }),
+        account("c", {
+          displayName: "Growth",
+          identifierSuffix: "12Ab",
+          institutionId: "again",
+        }),
+      ),
+    });
+    expect(tables.household.map(({ person: name }) => name)).toEqual([
+      "Person  A",
+      "person A (2)",
+      "None.",
+      "A, B",
+    ]);
+    const names = tables.accounts.map(({ name }) => String(name).toLowerCase());
+    expect(new Set(names).size).toBe(3);
+    expect(report).toContain("“A; B” is called “A, B”");
   });
 
   it("puts a file where it belongs", () => {
@@ -519,6 +562,92 @@ describe("investment statements", () => {
     expect(sold.tables.statement_holdings).toMatchObject([
       { units: null, value: null, value_currency: null, gone: "yes" },
     ]);
+  });
+
+  it("calls one holding the same on every statement, and two never", () => {
+    const statements = ["2026-Q1", "2026-Q2", "2026-Q3"];
+    let sortOrder = 0;
+    const on = (index: number, values: Partial<PositionInput>) => ({
+      id: `line-${sortOrder}`,
+      snapshotId: `snapshot-${index}`,
+      sortOrder: sortOrder++,
+      ...position,
+      ...stamps,
+      ...values,
+    });
+    const { tables, report } = invested(
+      {},
+      {
+        documents: statements.map((periodKey) =>
+          document(periodKey, { periodKey }),
+        ),
+        documentEnrichments: statements.map((documentId, index) => ({
+          id: `e${index}`,
+          documentId,
+          kind: "investment_statement" as const,
+          schemaVersion: 1,
+          entryMethod: "manual",
+          reviewStatus: "reviewed" as const,
+          revision: 1,
+          reviewedAt: null,
+          ...stamps,
+        })),
+        investmentStatementSnapshots: statements.map((_, index) => ({
+          id: `snapshot-${index}`,
+          enrichmentId: `e${index}`,
+          valuationDate: "2026-03-31",
+          coverageStart: null,
+          coverageEnd: null,
+          summaryCoverage: "partial" as const,
+          holdingsCoverage: "partial" as const,
+          notes: null,
+          ...stamps,
+        })),
+        investmentStatementPositions: [
+          on(0, { marketValue: "10" }),
+          on(0, { marketValue: "7", valueCurrency: "USD" }),
+          on(1, { marketValue: "8", valueCurrency: "USD" }),
+          on(2, { marketValue: "11" }),
+          ...["ABC", "DEF"].map((sourceIdentifier) =>
+            on(0, {
+              lineKind: "other",
+              instrumentId: null,
+              sourceLabel: "Position",
+              sourceIdentifier,
+              marketValue: "1",
+            }),
+          ),
+        ],
+      },
+    );
+    expect(
+      tables.statement_holdings.map(({ statement, name, currency, value }) => [
+        statement,
+        name,
+        currency,
+        value,
+      ]),
+    ).toEqual([
+      ["2026-Q1", "Example Fund, Series F", "CAD", "10.00"],
+      ["2026-Q1", "Example Fund, Series F (USD)", "USD", "7.00"],
+      ["2026-Q1", "Position", "CAD", "1.00"],
+      ["2026-Q1", "Position (DEF)", "CAD", "1.00"],
+      ["2026-Q2", "Example Fund, Series F (USD)", "USD", "8.00"],
+      ["2026-Q3", "Example Fund, Series F", "CAD", "11.00"],
+    ]);
+    expect(report).toContain("because a statement had it in two currencies");
+  });
+
+  it("takes the same cash in whichever order the amounts are", () => {
+    const totals = [
+      { cash: "12" },
+      { scope: "currency_component" as const, currency: "CAD", cash: "5" },
+    ];
+    for (const inOrder of [totals, [...totals].reverse()]) {
+      const { tables, report } = invested({ totals: inOrder });
+      expect(tables.statements[0]?.cash_cad).toBe("5.00");
+      expect(report).toContain("cash in CAD is 5 and 12");
+    }
   });
 
   it("takes the account's currency from its statements", () => {
